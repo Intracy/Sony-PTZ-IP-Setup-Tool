@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.DS_Store
+*.csv
+# Original-Software von Sony nicht einchecken
+*.msi
+*.exe
