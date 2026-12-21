@@ -46,6 +46,23 @@ Broadcast). Das funktioniert auch über einen Router hinweg – vorausgesetzt, d
 Direktanfragen und kennt über ihr Gateway den Weg zurück zum Mac. Das ist nicht bei jeder Kamera
 garantiert; der sichere Weg ist die temporäre IP am LAN-Anschluss.
 
+## PTZOptics SUPERJOY und andere Fremdgeräte (neu in 1.2)
+Der PTZOptics SUPERJOY spricht das Sony-Suchprotokoll nicht und hat keine eigene Netzwerk-Suche. Das Tool
+erkennt ihn deshalb an seiner **Web-Oberfläche** (HTTP auf Port 80, Seiten `/` und `/devices.html`).
+Weil das normales HTTP ist, klappt das auch über einen Router hinweg.
+
+- **Im eigenen Netz** (z. B. 192.168.0.x) wird das bei jedem „Aktualisieren“ automatisch mitgesucht;
+  angezeigt werden dort nur erkannte Geräte (SUPERJOY, PT-JOY-G4, PTZOptics-Kameras, Sony-Kameras und
+  -Controller über ihre Weboberfläche).
+- **In einem anderen Netz:** oben bei „Gezielt“ die IP eintragen, z. B. `10.10.10.17`, und
+  **immer mitsuchen** anhaken – dann taucht der Controller bei jeder Suche im Reiter „Controller“ auf.
+  Bei gezielter Suche wird jedes Gerät angezeigt, das eine Web-Oberfläche hat.
+- Solche Geräte sind mit **„nur über die Web-Oberfläche erkannt“** markiert. IP und Name lassen sich dort
+  nicht über das Tool ändern (das geht nur über die Web-Oberfläche des Geräts); der Link führt direkt hin.
+- Hilfreich zur Fehlersuche: Eine Sony-Kamera, die zwar eine Web-Oberfläche hat, aber nicht auf die
+  Sony-Suche antwortet, liegt meist in einem anderen Netz als der Mac.
+- Abschalten: Reiter „Netzwerk“ → Häkchen „Auch Geräte über ihre Web-Oberfläche erkennen“, bzw. `--no-web`.
+
 ## Terminal
 ```
 python3 rmip_setup.py --scan                       # nur suchen
@@ -53,6 +70,8 @@ python3 rmip_setup.py --set <MAC> <IP> <Maske> <Gateway> <Name>
 python3 rmip_setup.py --interface en7              # nur einen bestimmten Anschluss verwenden
 python3 rmip_setup.py --list-interfaces            # Netzwerkanschlüsse anzeigen
 python3 rmip_setup.py --find 10.10.10.0/24         # gezielt suchen (IP, Bereich oder Netz)
+python3 rmip_setup.py --find 10.10.10.17           # z. B. den SUPERJOY-Controller
+python3 rmip_setup.py --scan --no-web              # nur Sony-Suchprotokoll, ohne Web-Erkennung
 python3 rmip_setup.py --add-ip en7 10.10.10.250 255.255.255.0   # temporäre IP setzen
 python3 rmip_setup.py --remove-ip en7 10.10.10.250              # und wieder entfernen
 python3 rmip_setup.py --simulate                   # Demo ohne Hardware

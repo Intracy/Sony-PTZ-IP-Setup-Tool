@@ -30,6 +30,10 @@ keinen Code von Sony.
 """
 
 import argparse
+import concurrent.futures
+import html as htmllib
+import urllib.error
+import urllib.request
 import hmac
 import secrets
 import csv
@@ -49,7 +53,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 PORT_VISCA_NET = 52380          # 0xCC9C im Original
 STX, ETX, SEP = 0x02, 0x03, 0xFF
 CAMTABLE_PAGES = 4              # ENQ:camtable1 … camtable4
@@ -422,6 +426,121 @@ def expand_targets(text, limit=1024):
 
 
 # --------------------------------------------------------------------------
+# Erkennung über die Web-Oberfläche (für Geräte ohne Sony-Suchprotokoll,
+# z. B. PTZOptics SUPERJOY). Läuft per HTTP und damit auch über Router.
+# --------------------------------------------------------------------------
+
+_HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+HTTP_PATHS = ("/", "/devices.html", "/index.html")
+FINGERPRINTS = [
+    # (Suchbegriff, Hersteller, Modell, Art)
+    ("superjoy", "PTZOptics", "PT-SUPERJOY-G1", "controller"),
+    ("pt-joy", "PTZOptics", "PT-JOY-G4", "controller"),
+    ("ptzoptics", "PTZOptics", "PTZOptics-Gerät", "camera"),
+    ("rm-ip500", "Sony", "RM-IP500", "controller"),
+    ("rm-ip10", "Sony", "RM-IP10", "controller"),
+    ("srg-", "Sony", None, "camera"),
+    ("brc-", "Sony", None, "camera"),
+    ("ilme-fr7", "Sony", "ILME-FR7", "camera"),
+]
+
+
+def _title(body):
+    m = re.search(r"<title[^>]*>(.*?)</title>", body, re.I | re.S)
+    return htmllib.unescape(re.sub(r"\s+", " ", m.group(1))).strip()[:60] if m else ""
+
+
+def identify_http(title, body, server):
+    text = " ".join((title, server, body[:20000])).lower()
+    for key, vendor, model, kind in FINGERPRINTS:
+        if key in text:
+            if model is None:
+                m = re.search(r"\b((?:srg|brc)-[a-z0-9]+)", text)
+                model = m.group(1).upper() if m else "Sony-Kamera"
+            return {"vendor": vendor, "model": model, "kind": kind}
+    return None
+
+
+def http_probe(ip, timeout=1.0):
+    """Fragt die Web-Oberfläche an. None = kein Webserver erreichbar."""
+    info = None
+    for path in HTTP_PATHS:
+        url = "http://%s%s" % (ip, path)
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "RM-IP-Setup-Mac/" + VERSION})
+            with _HTTP.open(req, timeout=timeout) as r:
+                body = r.read(65536).decode("utf-8", "replace")
+                server, status = r.headers.get("Server", ""), r.status
+        except urllib.error.HTTPError as e:
+            try:
+                body = (e.read(65536) or b"").decode("utf-8", "replace")
+            except Exception:
+                body = ""
+            server, status = e.headers.get("Server", "") if e.headers else "", e.code
+        except Exception:
+            if path == "/":
+                return None
+            continue
+        title = _title(body)
+        if info is None:
+            info = {"ip": ip, "title": title, "server": server, "status": status, "url": "http://%s/" % ip}
+        elif title and not info["title"]:
+            info["title"] = title
+        ident = identify_http(title, body, server)
+        if ident:
+            info.update(ident)
+            return info
+    return info
+
+
+def arp_mac(ip):
+    """MAC aus dem ARP-Cache (nur im selben Netzsegment bekannt)."""
+    try:
+        out = subprocess.run(["arp", "-n", ip], capture_output=True, text=True, timeout=3).stdout
+    except Exception:
+        return ""
+    m = re.search(r"\b([0-9a-fA-F]{1,2}(?::[0-9a-fA-F]{1,2}){5})\b", out)
+    if not m:
+        return ""
+    return "-".join(p.zfill(2) for p in m.group(1).split(":")).upper()
+
+
+def http_sweep(ips, timeout=1.0, workers=64):
+    res = []
+    if not ips:
+        return res
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(workers, len(ips))) as ex:
+        for info in ex.map(lambda i: http_probe(i, timeout), ips):
+            if info:
+                res.append(info)
+    return res
+
+
+def http_device(info, direct):
+    mac = arp_mac(info["ip"])
+    vendor = info.get("vendor", "")
+    return {
+        "mac": mac or "ip:" + info["ip"],
+        "mac_raw": "",
+        "model": info.get("model") or (info["server"][:24] if info.get("server") else "Web-Gerät"),
+        "kind": info.get("kind", "other"),
+        "vendor": vendor,
+        "version": "",
+        "ip": info["ip"],
+        "mask": "",
+        "gateway": "",
+        "name": info.get("title") or info.get("model") or info["ip"],
+        "writable": False,
+        "source_ip": info["ip"],
+        "iface": "web",
+        "direct": direct,
+        "foreign": True,
+        "web": info["url"],
+        "note": ("%s · nur über die Web-Oberfläche erkannt" % vendor) if vendor else "Web-Oberfläche antwortet",
+    }
+
+
+# --------------------------------------------------------------------------
 # Transport
 # --------------------------------------------------------------------------
 
@@ -572,6 +691,9 @@ class SimTransport:
              "media": "", "addrs": []},
         ]
         self.interfaces = self.all_interfaces
+        self.web_devices = [http_device({"ip": "10.10.10.17", "title": "SUPERJOY", "server": "", "status": 200,
+                                         "url": "http://10.10.10.17/", "vendor": "PTZOptics",
+                                         "model": "PT-SUPERJOY-G1", "kind": "controller"}, False)]
         self.queue = []
         self.devices = []
         cams = [
@@ -721,17 +843,54 @@ class RmIp:
             "iface": iface,
         }
 
-    def scan(self, timeout=None, ifaces=None, targets=None):
+    def _http_candidates(self, unicast, sweep_local):
+        """(IPs für die Web-Erkennung, Menge der gezielt angefragten IPs)."""
+        targeted = [ip for ip in unicast if not ip.endswith(".255")]
+        ips = list(targeted)
+        if sweep_local:
+            own = {a["ip"] for i in self.t.interfaces for a in i["addrs"]}
+            for i in self.t.interfaces:
+                for a in i["addrs"]:
+                    if a.get("linklocal"):
+                        continue
+                    net = ipaddress.IPv4Network("%s/%s" % (a["ip"], a["mask"]), strict=False)
+                    if net.prefixlen < 22:
+                        continue
+                    ips += [str(h) for h in net.hosts() if str(h) not in own]
+        seen, out = set(), []
+        for ip in ips:
+            if ip not in seen:
+                seen.add(ip)
+                out.append(ip)
+        return out, set(targeted)
+
+    def scan(self, timeout=None, ifaces=None, targets=None, web=True):
         """ifaces: Liste von Kartennamen (None = alle), targets: Text mit
-        IPs/Bereichen/Netzen für Direktanfragen."""
+        IPs/Bereichen/Netzen für Direktanfragen, web: zusätzlich Geräte über
+        ihre Web-Oberfläche erkennen (z. B. PTZOptics SUPERJOY)."""
         timeout = self.scan_time if timeout is None else timeout
         unicast = expand_targets(targets) if targets else []
         if unicast:
             timeout = max(timeout, 3.0)
         found = {}
+        web_found = []
         with self.lock:
             self.t.configure(ifaces or None)
             self.t.drain()
+            web_thread = None
+            if web:
+                if isinstance(self.t, SimTransport):
+                    web_found = [dict(x, direct=False) for x in self.t.web_devices]
+                else:
+                    cands, targeted = self._http_candidates(unicast, sweep_local=True)
+
+                    def run():
+                        for info in http_sweep(cands):
+                            # Im eigenen Netz nur bekannte Geräte, gezielt angefragt alles
+                            if info["ip"] in targeted or info.get("vendor"):
+                                web_found.append(http_device(info, info["ip"] in targeted))
+                    web_thread = threading.Thread(target=run, daemon=True)
+                    web_thread.start()
             # zweimal senden, falls ein Broadcast verloren geht
             for attempt, wait in ((1, timeout * 0.4), (2, timeout * 0.6)):
                 self.t.send(msg_network_inquiry(), unicast)
@@ -740,7 +899,16 @@ class RmIp:
                     if dev:
                         dev["direct"] = addr[0] in unicast
                         found[dev["mac"]] = dev
-        return sorted(found.values(), key=lambda x: (x["kind"], x["name"].lower(), x["mac"]))
+            if web_thread:
+                web_thread.join(timeout=30)
+        sony_ips = {d["ip"] for d in found.values()}
+        for w in web_found:
+            if w["ip"] in sony_ips or w["mac"] in found:
+                continue
+            found[w["mac"]] = w
+        order = {"camera": 0, "controller": 1, "other": 2}
+        return sorted(found.values(), key=lambda x: (order.get(x["kind"], 3), x.get("foreign", False),
+                                                     x["name"].lower(), x["mac"]))
 
     # ---- Netzwerk setzen -------------------------------------------------
     def set_network(self, changes, timeout=5.0):
@@ -914,6 +1082,7 @@ input.tgt{font:inherit;width:300px;padding:4px 6px;border:1px solid var(--line);
     <span class="lbl">Gezielt:</span>
     <input type="text" id="tgt" class="tgt" placeholder="z. B. 10.10.10.16 · 10.10.10.1-50 · 10.10.10.0/24" spellcheck="false">
     <button class="b" id="tgtGo">Gezielt suchen</button>
+    <label class="lbl" title="Diese Adressen bei jedem „Aktualisieren“ mit anfragen"><input type="checkbox" id="tgtKeep"> immer mitsuchen</label>
   </div>
   <section id="tab-cam"></section>
   <section id="tab-ctl" hidden></section>
@@ -938,7 +1107,8 @@ input.tgt{font:inherit;width:300px;padding:4px 6px;border:1px solid var(--line);
       <h2>Netzwerkanschlüsse</h2>
       <div class="hint" style="margin:0 0 8px">Die Suche läuft über alle angehakten Anschlüsse gleichzeitig. Ein Anschluss braucht eine IP im Netz der Kameras, sonst kommen deren Antworten nicht zurück.</div>
       <div id="ifTable"></div>
-      <div class="bar" style="margin-top:8px"><button class="b" id="ifReload">Neu einlesen</button></div>
+      <div class="bar" style="margin-top:8px"><button class="b" id="ifReload">Neu einlesen</button>
+        <label style="margin-left:12px"><input type="checkbox" id="webOn" checked> Auch Geräte über ihre Web-Oberfläche erkennen (z. B. PTZOptics SUPERJOY) – im eigenen Netz und bei „Gezielt“</label></div>
     </div>
     <div class="card">
       <h2>Mit dem Kamera-Netz verbinden</h2>
@@ -1015,7 +1185,7 @@ function anyChanges(){return devices.some(changed)}
 
 function renderList(kind){
   const el=$('#tab-'+(kind==='camera'?'cam':'ctl'));
-  const list=devices.filter(d=>d.kind===kind);
+  const list=devices.filter(d=>d.kind===kind||(kind==='controller'&&d.kind==='other'));
   const label=kind==='camera'?'Kamera':'Controller';
   let h=`<div class="bar">
    <button class="b" data-a="refresh">Aktualisieren</button>
@@ -1030,7 +1200,7 @@ function renderList(kind){
   h+=`<table><thead><tr><th><input type="checkbox" class="all"></th><th>${label}name</th><th>MAC-Adresse</th><th>IP-Adresse</th><th>Subnetzmaske</th><th>Gateway</th><th>Modell</th><th>Version</th><th>über</th><th>Status</th><th></th></tr></thead><tbody>`;
   for(const d of list){const c=cur(d),e=edits[d.mac]||{};const st=status[d.mac];
     const cell=(k)=>`<td class="${e[k]!==undefined&&e[k]!==d[k]?'chg':''}"><input data-mac="${d.mac}" data-k="${k}" value="${esc(c[k])}" ${d.writable?'':'disabled'} spellcheck="false"></td>`;
-    h+=`<tr class="${d.writable?'':'ro'}"><td><input type="checkbox" class="sel" data-mac="${d.mac}"></td>${cell('name')}<td class="mono">${esc(d.mac)}</td>${cell('ip')}${cell('mask')}${cell('gateway')}<td>${esc(d.model)}</td><td>${esc(d.version)}</td><td>${esc(d.iface||'')}${d.direct?' <span class="tag" title="per Direktanfrage gefunden">direkt</span>':''}</td><td>${st?`<span class="${st.ok?'st-ok':'st-bad'}">${esc(st.text)}</span>`:(d.writable?'':'<span title="Konfiguration ist schreibgeschützt">🔒 schreibgeschützt</span>')}</td><td>${d.ip?`<a href="http://${esc(d.ip)}/" target="_blank">Web-Oberfläche</a>`:''}</td></tr>`}
+    h+=`<tr class="${d.writable?'':'ro'}"><td><input type="checkbox" class="sel" data-mac="${d.mac}"></td>${cell('name')}<td class="mono">${d.mac.startsWith('ip:')?'–':esc(d.mac)}</td>${cell('ip')}${cell('mask')}${cell('gateway')}<td>${esc(d.model)}${d.vendor&&d.foreign?` <span class="tag">${esc(d.vendor)}</span>`:''}</td><td>${esc(d.version)}</td><td>${esc(d.iface||'')}${d.direct?' <span class="tag" title="per Direktanfrage gefunden">direkt</span>':''}</td><td>${st?`<span class="${st.ok?'st-ok':'st-bad'}">${esc(st.text)}</span>`:(d.foreign?`<span class="tag w" title="Antwortet nicht auf die Sony-Suche – Einstellungen nur über die eigene Web-Oberfläche">${esc(d.note||'nur Web-Oberfläche')}</span>`:(d.writable?'':'<span title="Konfiguration ist schreibgeschützt">🔒 schreibgeschützt</span>'))}</td><td>${d.ip?`<a href="${esc(d.web||'http://'+d.ip+'/')}" target="_blank">Web-Oberfläche</a>`:''}</td></tr>`}
   h+='</tbody></table><div class="hint">Gelb = geändert, noch nicht übernommen. Name max. 8 Zeichen, ohne : " ,</div>';
   el.innerHTML=h;bindBar(el,kind);
   el.querySelectorAll('td input[data-k]').forEach(inp=>inp.oninput=()=>{const m=inp.dataset.mac,k=inp.dataset.k;(edits[m]=edits[m]||{})[k]=inp.value.trim();inp.parentElement.classList.toggle('chg',inp.value.trim()!==devices.find(x=>x.mac===m)[k])});
@@ -1039,19 +1209,27 @@ function renderList(kind){
 function renderAll(){renderList('camera');renderList('controller');}
 function bindBar(el,kind){el.querySelectorAll('[data-a]').forEach(b=>b.onclick=()=>({refresh:()=>doScan(),auto:()=>openAuto(kind,el),imp:()=>importList(kind),exp:()=>exportList(kind),apply:()=>applyList(kind)})[b.dataset.a]())}
 
+function savedTargets(){try{return localStorage.getItem('rmip_targets')||''}catch(e){return''}}
+function webOn(){try{return localStorage.getItem('rmip_web')!=='0'}catch(e){return true}}
 async function doScan(targets){
+  const explicit=!!targets;
+  if(!targets&&$('#tgtKeep').checked)targets=savedTargets();
   if(anyChanges()&&!confirm('Die Liste enthält Änderungen, die noch nicht übernommen wurden. Trotzdem neu laden?'))return;
   const sel=selectedIfaces();
   if(ifaces.length&&!sel.length){toast('Kein Netzwerkanschluss für die Suche ausgewählt.',5000);return}
-  toast(targets?'Gezielte Suche läuft …':'Suche Geräte …',4000);
-  try{const j=await api('scan',{ifaces:sel,targets:targets||''});
-    if(targets){const old=new Map(devices.map(d=>[d.mac,d]));for(const d of j.devices)old.set(d.mac,d);devices=[...old.values()]}else devices=j.devices;
+  toast(explicit?'Gezielte Suche läuft …':'Suche Geräte …',4000);
+  try{const j=await api('scan',{ifaces:sel,targets:targets||'',web:webOn()});
+    if(explicit){const old=new Map(devices.map(d=>[d.mac,d]));for(const d of j.devices)old.set(d.mac,d);devices=[...old.values()]}else devices=j.devices;
     edits={};status={};window._scanned=true;lastUsed=j.used||[];renderAll();fillCtlSel();renderChips();
     const nc=j.devices.filter(d=>d.kind==='camera').length,nt=j.devices.length-nc;
-    toast(`${nc} Kamera(s), ${nt} Controller gefunden${lastUsed.length?' (über '+lastUsed.map(u=>u.name).join(', ')+')':''}.`,5000)}
+    if(explicit&&!j.devices.length)toast('Unter '+targets+' hat kein Gerät geantwortet – weder auf die Sony-Suche noch mit einer Web-Oberfläche.',7000);else
+    toast(`${nc} Kamera(s), ${nt} Controller/Geräte gefunden${lastUsed.length?' (über '+lastUsed.map(u=>u.name).join(', ')+')':''}.`,5000)}
   catch(e){toast('Fehler: '+e.message,7000)}
 }
-$('#tgtGo').onclick=()=>{const t=$('#tgt').value.trim();if(!t){toast('Bitte IP, Bereich oder Netz eintragen.');return}doScan(t)};
+$('#tgtGo').onclick=()=>{const t=$('#tgt').value.trim();if(!t){toast('Bitte IP, Bereich oder Netz eintragen.');return}if($('#tgtKeep').checked){try{localStorage.setItem('rmip_targets',t)}catch(e){}}doScan(t)};
+$('#tgtKeep').onchange=()=>{const on=$('#tgtKeep').checked;try{localStorage.setItem('rmip_keep',on?'1':'0');if(on&&$('#tgt').value.trim())localStorage.setItem('rmip_targets',$('#tgt').value.trim())}catch(e){}};
+try{if(localStorage.getItem('rmip_keep')==='1'){$('#tgtKeep').checked=true;$('#tgt').value=savedTargets()}}catch(e){}
+$('#webOn').checked=webOn();$('#webOn').onchange=()=>{try{localStorage.setItem('rmip_web',$('#webOn').checked?'1':'0')}catch(e){}};
 $('#tgt').onkeydown=e=>{if(e.key==='Enter')$('#tgtGo').click()};
 
 // ---------- Netzwerk
@@ -1148,7 +1326,7 @@ function parseCsv(t){return t.replace(/\r/g,'').split('\n').filter(l=>l.trim()&&
 function pickFile(cb){const f=$('#fileIn');f.value='';f.onchange=()=>{const r=new FileReader();r.onload=()=>cb(r.result);r.readAsText(f.files[0])};f.click()}
 function exportList(kind){
   const head=(kind==='camera'?'Camera Name':'Controller Name')+',MAC Address,IP Address,Subnet Mask,Gateway address,Version';
-  const rows=devices.filter(d=>d.kind===kind).map(d=>{const c=cur(d);return[c.name,d.mac,c.ip,c.mask,c.gateway,d.version].join(',')});
+  const rows=devices.filter(d=>d.kind===kind&&!d.foreign).map(d=>{const c=cur(d);return[c.name,d.mac,c.ip,c.mask,c.gateway,d.version].join(',')});
   download((kind==='camera'?'CameraList_':'ControllerList_')+stamp()+'.csv',head+'\n'+rows.join('\n')+'\n');toast('Export erfolgreich.')}
 function importList(kind){pickFile(t=>{
   const rows=parseCsv(t);if(rows.length&&/name/i.test(rows[0][0]))rows.shift();
@@ -1160,15 +1338,15 @@ function importList(kind){pickFile(t=>{
     if(ip2n(ip)===null){alert(`Import fehlgeschlagen: „IP-Adresse“ in Zeile ${i+1} ist ungültig.`);return}
     if(!validMask(mask)){alert(`Import fehlgeschlagen: „Subnetzmaske“ in Zeile ${i+1} ist ungültig.`);return}
     if(gw&&ip2n(gw)===null){alert(`Import fehlgeschlagen: „Gateway“ in Zeile ${i+1} ist ungültig.`);return}
-    const d=devices.find(x=>x.mac===M&&x.kind===kind);if(!d){miss++;continue}
+    const d=devices.find(x=>x.mac===M&&x.kind===kind&&!x.foreign);if(!d){miss++;continue}
     edits[d.mac]={name,ip,mask,gateway:gw||d.gateway};n++}
   renderAll();toast(`Import erfolgreich: ${n} Gerät(e) übernommen${miss?`, ${miss} nicht im Netz gefunden`:''}. Zum Schreiben „Übernehmen“.`,6000)})}
 
 // ---------- Kameratabelle
-function controllers(){return devices.filter(d=>d.kind==='controller')}
+function controllers(){return devices.filter(d=>d.kind==='controller'&&!d.foreign)}
 function layout(model){return model==='RM-IP500'?{total:100,gs:10}:{total:112,gs:7}}
 function grp(nr,gs){return`Group${Math.floor((nr-1)/gs)+1}-${(nr-1)%gs+1}`}
-function fillCtlSel(){const s=$('#ctlSel'),v=s.value;s.innerHTML=controllers().map(c=>`<option value="${c.mac}">${esc(c.name)} – ${esc(c.model==='CONTROLLER'?'RM-IP10':c.model)} (${esc(c.ip)})</option>`).join('')||'<option value="">(kein Controller gefunden)</option>';if(v)s.value=v}
+function fillCtlSel(){const s=$('#ctlSel'),v=s.value;s.innerHTML=controllers().map(c=>`<option value="${c.mac}">${esc(c.name)} – ${esc(c.model==='CONTROLLER'?'RM-IP10':c.model)} (${esc(c.ip)})</option>`).join('')||'<option value="">(kein Sony-Controller RM-IP10/RM-IP500 gefunden)</option>';if(v)s.value=v}
 $('#ctlSel').onchange=()=>{if(tableDirty&&!confirm('Die Tabelle enthält ungespeicherte Änderungen. Verwerfen?')){$('#ctlSel').value=tableCtl.mac;return}table=null;tableDirty=false;renderTable()};
 $('#tLoad').onclick=async()=>{
   const mac=$('#ctlSel').value;if(!mac){toast('Kein Controller gefunden.');return}
@@ -1177,7 +1355,7 @@ $('#tLoad').onclick=async()=>{
   try{const j=await api('camtable_get',{mac,model:tableCtl.model});table=j.slots;tableDirty=false;renderTable();toast('Kameratabelle gelesen.')}catch(e){toast('Fehler: '+e.message,6000)}};
 function renderTable(){
   const w=$('#tableWrap');if(!table){w.innerHTML='<div class="empty">„Tabelle laden“ klicken.</div>';return}
-  const {gs}=layout(tableCtl.model);const cams=devices.filter(d=>d.kind==='camera');
+  const {gs}=layout(tableCtl.model);const cams=devices.filter(d=>d.kind==='camera'&&!d.foreign);
   const usedMacs=new Set(table.filter(s=>s.mac).map(s=>s.mac));const onlyUnused=$('#tUnused').checked;
   let h='<table><thead><tr><th>Gruppe – Nr.</th><th>Kamera</th><th>Kameraname</th><th>MAC-Adresse</th><th>IP-Adresse</th></tr></thead><tbody>';
   for(const s of table){
@@ -1194,7 +1372,7 @@ $('#tUnused').onchange=renderTable;
 $('#tClear').onclick=()=>{if(!table)return;if(!confirm('Alle Plätze der Tabelle leeren?'))return;table.forEach(s=>{s.mac=s.ip=s.name=''});tableDirty=true;renderTable()};
 $('#tAuto').onclick=()=>{if(!table){toast('Erst Tabelle laden.');return}$('#dTAuto').showModal()};
 $('#tAutoOk').onclick=()=>{
-  let cams=devices.filter(d=>d.kind==='camera').map(c=>Object.assign({mac:c.mac},cur(c)));
+  let cams=devices.filter(d=>d.kind==='camera'&&!d.foreign).map(c=>Object.assign({mac:c.mac},cur(c)));
   if(document.querySelector('input[name=tm]:checked').value==='range'){const f=ip2n($('#tFrom').value.trim()),t=ip2n($('#tTo').value.trim());if(f===null||t===null||t<f){alert('Der IP-Adressbereich ist ungültig.');return}
     cams=cams.filter(c=>{const n=ip2n(c.ip);return n!==null&&n>=f&&n<=t}).sort((a,b)=>ip2n(a.ip)-ip2n(b.ip))}
   else cams.sort((a,b)=>a.name.localeCompare(b.name,undefined,{numeric:true}));
@@ -1307,7 +1485,8 @@ class Handler(BaseHTTPRequestHandler):
             n = int(self.headers.get("Content-Length") or 0)
             req = json.loads(self.rfile.read(n) or b"{}")
             if path == "/api/scan":
-                devs = self.rmip.scan(ifaces=req.get("ifaces") or None, targets=req.get("targets") or None)
+                devs = self.rmip.scan(ifaces=req.get("ifaces") or None, targets=req.get("targets") or None,
+                                      web=bool(req.get("web", True)))
                 used = [{"name": i["name"], "ips": [a["ip"] for a in i["addrs"]]} for i in self.rmip.t.interfaces]
                 self._json({"devices": devs, "used": used})
             elif path == "/api/set_network":
@@ -1353,9 +1532,11 @@ def print_devices(devs):
     fmt = "%-10s %-9s %-17s %-15s %-15s %-15s %-10s %-6s %s"
     print(fmt % ("Typ", "Name", "MAC", "IP", "Maske", "Gateway", "Modell", "über", "Version"))
     for d in devs:
-        print(fmt % ("Kamera" if d["kind"] == "camera" else "Controller", d["name"], d["mac"], d["ip"],
+        print(fmt % ({"camera": "Kamera", "controller": "Controller"}.get(d["kind"], "Gerät"), d["name"][:9],
+                     "–" if d["mac"].startswith("ip:") else d["mac"], d["ip"],
                      d["mask"], d["gateway"], d["model"], d.get("iface", ""),
-                     d["version"] + ("" if d["writable"] else " (schreibgeschützt)")))
+                     d["version"] + (" (%s)" % d["note"] if d.get("foreign") else
+                                     ("" if d["writable"] else " (schreibgeschützt)"))))
 
 
 def print_interfaces(ifs):
@@ -1378,6 +1559,8 @@ def main():
     ap.add_argument("--add-ip", nargs=3, metavar=("ANSCHLUSS", "IP", "MASKE"),
                     help="temporäre zusätzliche IP setzen, z. B. --add-ip en7 10.10.10.250 255.255.255.0")
     ap.add_argument("--remove-ip", nargs=2, metavar=("ANSCHLUSS", "IP"), help="temporäre IP wieder entfernen")
+    ap.add_argument("--no-web", action="store_true",
+                    help="keine Erkennung über die Web-Oberfläche (z. B. für PTZOptics SUPERJOY)")
     ap.add_argument("--simulate", action="store_true", help="Simulierte Geräte statt echtem Netzwerk (Demo/Test)")
     ap.add_argument("--target", action="append", help="zusätzliche Direktanfrage an diese IP bei jeder Suche (mehrfach möglich)")
     ap.add_argument("--interface", help="nur diesen Anschluss verwenden, z. B. en7")
@@ -1426,7 +1609,7 @@ def main():
 
     if a.scan or a.find:
         try:
-            devs = rmip.scan(ifaces=only, targets=a.find)
+            devs = rmip.scan(ifaces=only, targets=a.find, web=not a.no_web)
         except ValueError as e:
             print("Fehler: %s" % e)
             sys.exit(2)
